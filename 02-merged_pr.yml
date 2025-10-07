@@ -1,0 +1,113 @@
+name: PR Merge → Build & Deploy to CVAAS
+description: >
+  Runs when a pull request to main is closed and merged.
+  Extracts the site from the branch name, sets up dependencies,
+  builds the production AVD configuration, uploads the intended
+  configs as artifacts, and deploys them to CVAAS.
+
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - main
+
+jobs:
+  on_close_pr:
+    # Run only if the PR was actually merged
+    if: github.event.pull_request.merged == true
+    runs-on: [avd]
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: spglobal-main/l2ls-fabric
+
+    env:
+      # Align with Makefile
+      PYTHON_VERSION: "3.12"
+      VENV_PATH: .venv
+      COLLECTIONS_PATH: .collections
+
+    steps:
+
+      - name: Validate branch name is a fabric branch
+        run: |
+          BRANCH="${{ github.head_ref }}"
+          echo "Checking branch name: $BRANCH"
+          if [[ ! "$BRANCH" =~ ^[a-z]{2}[0-9]{2}- ]]; then
+            echo "❌ Branch '$BRANCH' does not look like a fabric branch. Exiting."
+            exit 1
+          fi
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # we need history to diff sites
+
+
+      - name: Extract Site from branch name
+        id: extract_site
+        run: |
+          BRANCH="${{ github.head_ref }}"
+          echo "Branch: $BRANCH"
+          SITE=$(echo "$BRANCH" | cut -d '-' -f1)
+          FABRIC=$(echo "$SITE" | tr a-z A-Z)
+          echo "Extracted Site from branch name: $SITE"
+          echo "Fabric Name: $FABRIC"
+          echo "SITE=$SITE" >> $GITHUB_ENV
+          echo "FABRIC=$FABRIC" >> $GITHUB_ENV
+          echo "site=$SITE" >> $GITHUB_OUTPUT
+
+      - name: Show current directory and files
+        run: |
+          echo "Current dir: $(pwd)"
+          ls -la
+
+      - name: Get Python Version
+        run: python -V
+          #export PATH="/usr/bin:/usr/bin/python3.12:$PATH"
+      - name: Add Python 3.12 to PATH (if not already)
+        run: |
+          echo "PATH before: $PATH"
+          export PATH="/usr/bin:$PATH"
+          echo "PATH After: $PATH"
+          which python3.12 || echo "python3.12 not found!"
+          python3.12 --version || true
+
+      - name: Get Python Version After Adding Path
+        run: python -V
+
+      - name: Cache Python virtualenv
+        uses: actions/cache@v4
+        id: venv-cache
+        with:
+          path: spglobal-main/l2ls-fabric/.venv
+          key: venv-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+
+      - name: Cache collections
+        uses: actions/cache@v4
+        id: galaxy-cache2
+        with:
+          path: spglobal-main/l2ls-fabric/.collections
+          key: collections-${{ runner.os }}-${{ hashFiles('collection-requirements*.yml') }}
+
+
+      - name: Install Dependencies via Makefile
+        run: make install-deps
+        env:
+          PYTHON_VERSION: 3.12
+
+      - name: 🛠️ Build AVD Config for Site
+        run: make build-${{ env.SITE }}
+
+      - name: Upload intended configs as artifacts from branch
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: prod_intended-${{ env.FABRIC }}
+          path: spglobal-main/l2ls-fabric/intended/${{ env.FABRIC }}/**/*
+          retention-days: 90
+
+      - name: 🧪 Deploy Config to CVAAS
+        if: success()
+        run: make deploy-${{ env.SITE }}
+

@@ -1,0 +1,154 @@
+name: Create Release (Major.Minor)
+description: >
+  This workflow creates a manual GitHub Release with version tags
+  using a major.minor scheme (v1.0 → v1.9, then v2.0, etc.).
+  It automatically calculates the next tag, pushes it,
+  and publishes a GitHub Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_name:
+        description: 'Release title'
+        required: false
+        default: 'Release'
+      release_description:
+        description: 'Detailed release description'
+        required: true
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  create_release:
+    runs-on: [avd]
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: spglobal-main/l2ls-fabric
+    env:
+      PYTHON_VERSION: "3.12"
+      VENV_PATH: .venv
+      COLLECTIONS_PATH: .collections  
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for pushing
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}
+
+      - name: Add Python 3.12 to PATH (if not already)
+        run: |
+          which python3.12 || echo "python3.12 not found"
+          python3.12 --version || true
+
+      - name: Cache Python virtualenv
+        uses: actions/cache@v4
+        id: venv-cache
+        with:
+          path: spglobal-main/l2ls-fabric/.venv
+          key: venv-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            venv-${{ runner.os }}-
+
+      - name: Cache collections
+        uses: actions/cache@v4
+        id: galaxy-cache2
+        with:
+          path: spglobal-main/l2ls-fabric/.collections
+          key: collections-${{ runner.os }}-${{ hashFiles('collection-requirements*.yml') }}
+          restore-keys: |
+            collections-${{ runner.os }}-
+
+      - name: Install Dependencies via Makefile
+        run: make install-deps
+        env:
+          PYTHON_VERSION: 3.12
+
+      - name: 🛠️ Build AVD Config for all Sites
+        run: make build-all
+
+      - name: Validate intended configs exist
+        run: |
+          if [ ! -d intended ] || [ -z "$(ls -A intended)" ]; then
+            echo "❌ No intended configs found!"
+            exit 1
+          fi
+          echo "✅ Intended configs found"
+
+      - name: Determine new tag (major.minor)
+        id: tag
+        run: |
+          # Find latest tag v<major>.<minor>
+          LATEST_TAG=$(git tag --list "v[0-9]*.[0-9]*" --sort=-v:refname | head -n 1)
+
+          if [ -z "$LATEST_TAG" ]; then
+            # Start at v1.0 if no tags exist
+            NEW_TAG="v1.0"
+          else
+            MAJOR=$(echo "$LATEST_TAG" | cut -d. -f1 | tr -d 'v')
+            MINOR=$(echo "$LATEST_TAG" | cut -d. -f2)
+
+            if [ "$MINOR" -lt 9 ]; then
+              NEW_MINOR=$((MINOR+1))
+              NEW_TAG="v${MAJOR}.${NEW_MINOR}"
+            else
+              NEW_MAJOR=$((MAJOR+1))
+              NEW_TAG="v${NEW_MAJOR}.0"
+            fi
+          fi
+
+          echo "📌 Latest tag: $LATEST_TAG → New tag: $NEW_TAG"
+          echo "new_tag=$NEW_TAG" >> $GITHUB_ENV
+          echo "latest_tag=$LATEST_TAG" >> $GITHUB_ENV
+
+
+      - name: Package intended configs per site
+        run: |
+          mkdir -p release_assets
+          echo "Looking for site folders under $(pwd)/intended"
+          ls -la intended || true
+          for site in intended/*; do
+            if [ -d "$site" ]; then
+              sitename=$(basename "$site")
+              echo "Packaging $sitename"
+              tar -czf "release_assets/${sitename}.tar.gz" -C intended "$sitename"
+            fi
+          done
+          echo "Created archives:"
+          ls -lh release_assets
+
+      - name: Upload site archives as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-archives-${{ env.new_tag }}
+          path: spglobal-main/l2ls-fabric/release_assets/*.tar.gz
+          retention-days: 7
+
+      - name: Create GitHub Release and upload all site archives
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.new_tag }}
+          name: ${{ github.event.inputs.release_name }} ${{ env.new_tag }}
+          body: |
+            🚀 ${{ github.event.inputs.release_description }}
+            Previous: ${{ env.latest_tag }}
+            New: ${{ env.new_tag }}
+          files: spglobal-main/l2ls-fabric/release_assets/*.tar.gz
+          fail_on_existing_tag: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+
+
+
+
